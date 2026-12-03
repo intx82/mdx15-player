@@ -1,0 +1,26 @@
+{
+  "top": {
+    "device": "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:8.2.2:1.0-video-index0",
+    "format": "mjpeg",
+    "size": "1280x720",
+    "fps": 30
+  },
+  "right": {
+    "device": "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:13.1.1:1.0-video-index0",
+    "format": "mjpeg",
+    "size": "1280x720",
+    "fps": 30
+  },
+  "rear": {
+    "device": "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:13.1.2:1.0-video-index0",
+    "format": "mjpeg",
+    "size": "1280x720",
+    "fps": 30
+  },
+  "head": {
+    "device": "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:13.4:1.0-video-index0",
+    "format": "yuyv422",
+    "size": "640x480",
+    "fps": 30
+  }
+}

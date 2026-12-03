@@ -1,12 +1,21 @@
-/mc_test.rml
-/md-G54.nc
-/md-G54.rml
-/md-pocket.rml
-/md.nc
-/md.rml
-/test.20260703-170456.FCBak
-/test.FCStd
-/test.grb
-/test.nc
-/test.rml
-/ztest.rml
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# CAD designs, CAM exports and generated machine programs
+*.FCStd
+*.FCStd1
+*.FCBak
+*.g54
+*.gcode
+*.nc
+*.grb
+*.rml
+
+# Local camera configuration, machine references and captured session data
+/cameras.json
+/work_setup.json
+/captures/

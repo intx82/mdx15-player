@@ -2,7 +2,7 @@
 """
 g2r_mdx15.py
 
-Version: 260703_04
+Version: 261129_01
 
 Small G-code -> classic Roland RML-1 converter for Roland Modela MDX-15/MDX-20.
 
@@ -18,7 +18,7 @@ Supported G-code subset:
   G17          XY plane select
   G20/G21      inches / millimeters
   G28          optional home/init behavior
-  G54-G59      accepted and ignored
+  G54          input already uses the selected CAM origin; G55-G59 rejected
   G90/G91      absolute / relative distance mode
   F            feed rate, converted from mm/min to RML V mm/s
   M3/M03       spindle on only if --allow-spindle is set
@@ -33,14 +33,14 @@ Output RML style:
   V...
   Zx,y,z;
 
-  In 260703_04, every emitted Zx,y,z; move is preceded by its own V...; feed command.
+  V is modal: emit a feed command before the first move and when speed changes.
 
 Coordinates are emitted in MDX-15 3D RML units: 40 units = 1 mm.
 
 Safety defaults:
   - spindle stays disabled unless --allow-spindle is used
-  - G54/G55/etc. are ignored
-  - unsupported commands are warned to stderr, not emitted
+  - G54 coordinates are used directly; G55-G59 require a separate CAM export
+  - unsupported commands fail conversion before the output file is written
 """
 
 from __future__ import annotations
@@ -51,13 +51,13 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 
-__version__ = "260703_04"
+__version__ = "261129_01"
 
 ESC_K = "\x1b.K"
-WORD_RE = re.compile(r"([A-Za-z])([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
+WORD_RE = re.compile(r"([A-Za-z])\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
 
 
 @dataclass
@@ -70,6 +70,8 @@ class MachineState:
     z: float = 0.0
     feed_mm_min: float = 60.0      # G-code feed, mm/min
     spindle_on: bool = False
+    motion: Optional[int] = None
+    ended: bool = False
 
 
 @dataclass
@@ -90,11 +92,20 @@ class ConvertOptions:
 
 class Converter:
     def __init__(self, opts: ConvertOptions):
+        for name in ("scale", "rapid_mm_s", "default_feed_mm_s", "max_feed_mm_s", "arc_segment_mm"):
+            value = getattr(opts, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not math.isfinite(opts.z_offset_mm):
+            raise ValueError("Z offset must be finite")
+        if not 0.1 <= opts.max_feed_mm_s <= 15:
+            raise ValueError("max_feed_mm_s must be between 0.1 and 15")
         self.opts = opts
         self.state = MachineState(feed_mm_min=opts.default_feed_mm_s * 60.0)
         self.out: List[str] = []
         self.warn_count = 0
         self.move_count = 0
+        self.last_feed_value = None
 
     def warn(self, msg: str) -> None:
         self.warn_count += 1
@@ -115,6 +126,8 @@ class Converter:
 
     def emit(self, cmd: str) -> None:
         self.out.append(cmd)
+        if cmd in ("^IN;", "IN;"):
+            self.last_feed_value = None
 
     def emit_header(self) -> None:
         if not self.opts.header:
@@ -123,7 +136,7 @@ class Converter:
         self.emit("^IN;")
         self.emit("^PA;")
         self.emit("!MC0;")
-        self.emit(f"V{self.fmt_num(self.opts.default_feed_mm_s)};")
+        self.emit_feed(self.opts.default_feed_mm_s)
 
     def emit_footer(self) -> None:
         if not self.opts.footer:
@@ -141,8 +154,12 @@ class Converter:
         return min(self.opts.max_feed_mm_s, feed_mm_s)
 
     def emit_feed(self, feed_mm_s: float) -> None:
-        feed_mm_s = min(self.opts.max_feed_mm_s, max(0.01, feed_mm_s))
-        self.emit(f"V{self.fmt_num(feed_mm_s)};")
+        # Coordinate precision must not round a 0.5 mm/s plunge to V0.
+        feed_mm_s = min(self.opts.max_feed_mm_s, max(0.1, feed_mm_s))
+        value = f"{feed_mm_s:.6f}".rstrip("0").rstrip(".")
+        if value != self.last_feed_value:
+            self.emit(f"V{value};")
+            self.last_feed_value = value
 
     def emit_z_move(self, x: float, y: float, z: float) -> None:
         # MDX-15/20 3D RML move. Do not emit !ZE.
@@ -154,8 +171,7 @@ class Converter:
         self.move_count += 1
 
     def emit_feed_and_z_move(self, feed_mm_s: float, x: float, y: float, z: float) -> None:
-        # MDX-15 seems happier when each motion record carries an explicit feed.
-        # Feed is emitted before Z because RML V is modal and applies to following moves.
+        # V is modal; preserve speed changes without redundant records and waits.
         self.emit_feed(feed_mm_s)
         self.emit_z_move(x, y, z)
 
@@ -189,12 +205,10 @@ class Converter:
 
     def arc_move(self, words: dict, clockwise: bool) -> None:
         if self.state.plane != "G17":
-            self.warn("arc ignored: only G17 XY-plane arcs are supported")
-            return
+            raise ValueError("only G17 XY-plane arcs are supported")
 
-        if "I" not in words or "J" not in words:
-            self.warn("arc ignored: only I/J center-offset arcs are supported")
-            return
+        if "R" in words or not ({"I", "J"} & words.keys()):
+            raise ValueError("arcs require I/J center offsets; R arcs are unsupported")
 
         sx, sy, sz = self.state.x, self.state.y, self.state.z
         ex = self.target_axis(words, "X", sx)
@@ -202,17 +216,16 @@ class Converter:
         ez = self.target_axis(words, "Z", sz)
 
         # I/J are center offsets from current start point.
-        cx = sx + self.apply_units(words["I"])
-        cy = sy + self.apply_units(words["J"])
+        cx = sx + self.apply_units(words.get("I", 0.0))
+        cy = sy + self.apply_units(words.get("J", 0.0))
 
         r0 = math.hypot(sx - cx, sy - cy)
         r1 = math.hypot(ex - cx, ey - cy)
         if r0 <= 0:
-            self.warn("arc ignored: zero radius")
-            return
+            raise ValueError("arc has zero radius")
 
         if abs(r0 - r1) > 0.25:
-            self.warn(f"arc radius mismatch: start={r0:.3f}mm end={r1:.3f}mm")
+            raise ValueError(f"arc radius mismatch: start={r0:.3f}mm end={r1:.3f}mm")
 
         a0 = math.atan2(sy - cy, sx - cx)
         a1 = math.atan2(ey - cy, ex - cx)
@@ -236,6 +249,8 @@ class Converter:
             x = cx + math.cos(a) * r0
             y = cy + math.sin(a) * r0
             z = sz + (ez - sz) * t
+            if i == nseg:
+                x, y, z = ex, ey, ez
             self.emit_feed_and_z_move(feed_mm_s, x, y, z)
 
         self.state.x, self.state.y, self.state.z = ex, ey, ez
@@ -250,12 +265,12 @@ class Converter:
         elif m == 5:
             self.emit("!MC0;")
             self.state.spindle_on = False
-        elif m in (0, 1, 2, 30):
-            # Program stop/end. Keep output safe.
+        elif m in (2, 30):
             self.emit("!MC0;")
             self.state.spindle_on = False
+            self.state.ended = True
         else:
-            self.warn(f"unsupported M{m}, ignored")
+            raise ValueError(f"unsupported M{m}; split manual stops/tool changes into separate jobs")
 
     def handle_g(self, g: int, words: dict) -> None:
         if g == 0:
@@ -281,10 +296,12 @@ class Converter:
             else:
                 self.emit("^IN;")
                 self.state.x = self.state.y = self.state.z = 0.0
-        elif 54 <= g <= 59:
+        elif g == 54:
             # Work coordinate selection. FreeCAD usually already outputs
             # coordinates relative to the chosen work origin.
             pass
+        elif 55 <= g <= 59:
+            raise ValueError("multiple work coordinate systems are unsupported; export one G54 origin")
         elif g == 90:
             self.state.absolute = True
             self.emit("^PA;")
@@ -292,13 +309,15 @@ class Converter:
             self.state.absolute = False
             # Internally we still convert to absolute output, but preserve
             # semantics for following input coordinates.
-        elif g in (40, 43, 49, 64, 80, 94):
+        elif g in (40, 49, 64, 80, 94):
             # Common modal setup codes that do not need RML output here.
             pass
         else:
-            self.warn(f"unsupported G{g}, ignored")
+            raise ValueError(f"unsupported G{g}")
 
     def parse_words(self, line: str) -> List[Tuple[str, float]]:
+        if WORD_RE.sub("", line).strip():
+            raise ValueError(f"unrecognized G-code text: {line}")
         return [(m.group(1).upper(), float(m.group(2))) for m in WORD_RE.finditer(line)]
 
     def strip_comments(self, line: str) -> str:
@@ -311,51 +330,82 @@ class Converter:
 
     def convert_line(self, raw_line: str, line_no: int) -> None:
         line = self.strip_comments(raw_line)
-        if not line:
+        if not line or line == "%" or self.state.ended:
             return
 
         words_list = self.parse_words(line)
         if not words_list:
             return
 
-        # Store last value per letter for axis params; keep all G/M commands.
         words = {}
         g_codes: List[int] = []
         m_codes: List[int] = []
 
         for letter, value in words_list:
+            if not math.isfinite(value):
+                raise ValueError("non-finite G-code value")
             if letter == "N":
                 continue
-            if letter == "G":
-                g_codes.append(int(round(value)))
-            elif letter == "M":
-                m_codes.append(int(round(value)))
-            elif letter == "F":
-                feed = self.apply_units(value)
-                if feed > 0:
-                    self.state.feed_mm_min = feed
-            elif letter == "S":
-                # MDX-15 speed command support is model-dependent. Ignore.
-                pass
-            elif letter == "T":
-                # Tool changes are manual on this kind of setup.
-                self.warn(f"line {line_no}: T{int(round(value))} tool-change ignored")
+            if letter in ("G", "M"):
+                if not value.is_integer():
+                    raise ValueError(f"unsupported {letter}{value:g}; decimal commands are not rounded")
+                (g_codes if letter == "G" else m_codes).append(int(value))
             else:
+                if letter not in "XYZIJKRFST":
+                    raise ValueError(f"unsupported word {letter}{value:g}")
+                if letter in words:
+                    raise ValueError(f"duplicate {letter} word")
                 words[letter] = value
 
-        # Process modal commands in the order they appeared where possible.
-        for letter, value in words_list:
-            if letter.upper() == "G":
-                self.handle_g(int(round(value)), words)
-            elif letter.upper() == "M":
-                self.handle_m(int(round(value)))
+        motion_codes = [g for g in g_codes if g in (0, 1, 2, 3)]
+        if len(motion_codes) > 1:
+            raise ValueError("multiple motion commands in one block")
+        for group in ((17, 18, 19), (20, 21), (90, 91), tuple(range(54, 60))):
+            if sum(g in group for g in g_codes) > 1:
+                raise ValueError("conflicting modal commands in one block")
+        if any(m not in (3, 4, 5, 2, 30) for m in m_codes):
+            raise ValueError("unsupported M-code; manual stops/tool changes require separate jobs")
+        if "T" in words:
+            self.warn(f"line {line_no}: T{words['T']:g}; install this tool manually before playback")
+
+        # Block modes and units apply to all parameters, regardless of word order.
+        for g in g_codes:
+            if g not in (0, 1, 2, 3):
+                self.handle_g(g, words)
+        if "F" in words:
+            if words["F"] <= 0:
+                raise ValueError("feed must be positive")
+            self.state.feed_mm_min = self.apply_units(words["F"])
+        if motion_codes:
+            self.state.motion = motion_codes[0]
+        if 80 in g_codes:
+            self.state.motion = None
+
+        # Start/stop the spindle before the block's move; end the program after it.
+        for m in m_codes:
+            if m in (3, 4, 5):
+                self.handle_m(m)
+        has_motion = bool({"X", "Y", "Z", "I", "J", "R"} & words.keys())
+        if has_motion and 28 not in g_codes:
+            if self.state.motion is None:
+                raise ValueError("axis words without an active G0/G1/G2/G3 motion mode")
+            self.handle_g(self.state.motion, words)
+        for m in m_codes:
+            if m in (2, 30):
+                self.handle_m(m)
 
     def convert_text(self, text: str) -> str:
+        self.state = MachineState(feed_mm_min=self.opts.default_feed_mm_s * 60.0)
+        self.warn_count = self.move_count = 0
+        self.last_feed_value = None
         self.out = []
         self.emit_header()
 
         for idx, line in enumerate(text.splitlines(), start=1):
-            self.convert_line(line, idx)
+            try:
+                self.convert_line(line, idx)
+            except ValueError as ex:
+                raise ValueError(f"line {idx}: {ex}") from ex
 
         self.emit_footer()
         return self.opts.line_ending.join(self.out) + self.opts.line_ending
@@ -378,7 +428,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--arc-segment-mm", type=float, default=0.25, help="Arc approximation segment length, default: 0.25 mm")
     p.add_argument("--line-ending", choices=("crlf", "lf", "none"), default="crlf", help="Output line ending, default: crlf")
     p.add_argument("--g28-home", action="store_true", help="Convert G28 to IN; instead of ignoring it")
-    p.add_argument("--decimals", type=int, default=0, help="RML output decimals, default: 0 integer 0.01mm units")
+    p.add_argument("--decimals", type=int, default=0, help="Coordinate decimals, default: 0 (integer 0.025 mm units); feeds retain decimals")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
 
@@ -398,7 +448,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     le = {"crlf": "\r\n", "lf": "\n", "none": ""}[args.line_ending]
 
-    opts = ConvertOptions(
+    option_values = dict(
         scale=args.scale,
         rapid_mm_s=args.rapid_mm_s,
         default_feed_mm_s=args.default_feed_mm_s,
@@ -416,8 +466,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     with open(args.input, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
 
-    conv = Converter(opts)
-    rml = conv.convert_text(text)
+    try:
+        conv = Converter(ConvertOptions(**option_values))
+        rml = conv.convert_text(text)
+    except ValueError as ex:
+        print(f"conversion failed: {ex}", file=sys.stderr)
+        return 2
 
     with open(output, "w", encoding="ascii", newline="") as f:
         f.write(rml)

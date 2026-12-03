@@ -1,29 +1,12 @@
 #!/usr/bin/env python3
-"""
-mdx15_ncurses_sender.py
+"""Interactive MDX-15 RML sender: validate first, then PLAY or STEP.
 
-Small ncurses sender for Roland MDX/Modela style serial jobs.
-Works with:
-  - /dev/ttyMDX15 created by socat
-  - real /dev/ttyUSBx serial adapter
-  - any pyserial-compatible tty
-
-Playback defaults to one operation at a time with motion-estimated delay from movement length and V feed.
-
-Keys:
-  SPACE / p   play / pause
-  ENTER / n   step one command/record
-  LEFT/RIGHT  jog X by --xy-jog-step-mm
-  UP/DOWN     jog Y by --xy-jog-step-mm
-  PAGE DOWN   jog Z down by --jog-step-mm
-  PAGE UP     jog Z up by --jog-step-mm
-  z           set current jog Z as file Z offset
-  0           clear pending Z jog/offset if no file data was sent yet
-  s           stop sending and optionally send abort command
-  a           send safe abort now: ESC.K, spindle off, computed Z lift, stay open
-  q           quit/stop sending
-
-Version: 260703_12
+SPACE/p pauses transmission (already-sent motion and spindle may continue).
+s/q cancel buffered work, request spindle off, and exit. a cancels the job
+and keeps manual jogging available. A cancelled job cannot be resumed.
+Arrow keys jog XY by 1 mm; Page Up/Down jog Z by 0.1 mm.
+z sets the file Z offset from accumulated Z jog; 0 clears only the file offset.
+Position and timing are command estimates, not machine feedback.
 """
 
 import argparse
@@ -34,6 +17,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from mdx import ABORT, abort, default_port, open_serial, record_end, records, write_record
 
 try:
     import serial
@@ -41,59 +25,43 @@ except ImportError:  # handled in main
     serial = None
 
 
-__version__ = "260703_12"
+__version__ = "261129_01"
 
 # Roland/RML clear-buffer command commonly used before sending a job.
 ROLAND_ABORT = b"\x1b.K"
-ROLAND_SAFE_INIT = b"\x1b.KIN;!MC0;"
 RECORD_DELIMITERS = (ord(";"), ord("\n"), ord("\r"))
 WHITESPACE_BYTES = b" \t\r\n"
 
 # Operator-facing CLI is intentionally small. Most tuning values are constants
 # so the MDX-15 workflow stays repeatable between jobs.
-DEFAULT_PORT = "/dev/ttyMDX15"
-DEFAULT_BAUD = 9600
-DEFAULT_BYTESIZE = 8
-DEFAULT_PARITY = "N"
-DEFAULT_STOPBITS = 1
+DEFAULT_PORT = default_port()
 DEFAULT_RTSCTS = True
 
 DEFAULT_CHUNK_SIZE = 64
 DEFAULT_STEP_MODE = "record"
 DEFAULT_PLAY_MODE = "record"
-DEFAULT_OP_DELAY = 0.05
-DEFAULT_OP_DELAY_MODE = "motion"
+DEFAULT_OP_DELAY = 0.25
 DEFAULT_INITIAL_FEED_MM_S = 1.0
 DEFAULT_MOTION_OVERHEAD = 0.10
 DEFAULT_MOTION_DELAY_FACTOR = 1.2
 DEFAULT_MOTION_MIN_DELAY = 0.02
-DEFAULT_MOTION_MAX_DELAY = 3.0
 DEFAULT_MAX_STEP_BYTES = 4096
-DEFAULT_WRITE_TIMEOUT = 0.25
-DEFAULT_CHUNK_DELAY = 0.0
 DEFAULT_POLL_DELAY = 0.02
-DEFAULT_FLUSH_EACH_CHUNK = False
 
-DEFAULT_INIT = False
-DEFAULT_PREPEND_SAFE = False
 DEFAULT_INIT_DELAY = 0.2
-DEFAULT_ABORT_ON_STOP = False
-DEFAULT_ABORT_Z_MIN_LIFT_MM = 0.0
-DEFAULT_ABORT_Z_EXTRA_LIFT_MM = 0.0
-DEFAULT_ABORT_Z_FEED_MM_S = 1.0
 DEFAULT_DONE_DELAY = 1.0
 
 DEFAULT_Z_SCALE = 40.0
 DEFAULT_JOG_STEP_MM = 0.1
 DEFAULT_JOG_FEED_MM_S = 1.0
 DEFAULT_XY_JOG_STEP_MM = 1.0
-DEFAULT_XY_JOG_FEED_MM_S = 5.0
+DEFAULT_XY_JOG_FEED_MM_S = 1.0
 
 # Classic MDX-15/20 3D command emitted by our converter:
 #   Zx,y,z;
 # We only rewrite this command, not !ZE.
 RML_Z_CMD_RE = re.compile(
-    rb"(^|[\r\n])([ \t]*Z[ \t]*)([-+]?(?:\d+(?:\.\d*)?|\.\d+))[ \t]*,[ \t]*"
+    rb"(^|(?<=[;\r\n]))([ \t]*Z[ \t]*)([-+]?(?:\d+(?:\.\d*)?|\.\d+))[ \t]*,[ \t]*"
     rb"([-+]?(?:\d+(?:\.\d*)?|\.\d+))[ \t]*,[ \t]*"
     rb"([-+]?(?:\d+(?:\.\d*)?|\.\d+))([ \t]*;)",
     re.MULTILINE,
@@ -117,6 +85,7 @@ class MotionState:
     z_mm: float = 0.0
     feed_mm_s: float = 1.0
     absolute: bool = True
+    target_known: bool = False
 
 
 @dataclass
@@ -134,6 +103,10 @@ class SenderState:
     last_status: str = "Ready"
     current_op: str = "-"
     current_op_offset: int = 0
+    ready_at: float = 0.0
+    job_cancelled: bool = False
+    short_op_delay: float = None
+    short_move_mm: float = 1.0
 
     # Jogged XYZ is the physical manual displacement applied with jog keys.
     # Negative Z means lower/down on the MDX-15 test we confirmed.
@@ -285,7 +258,9 @@ def draw(stdscr, state: SenderState, filename: str, port: str, total: int, chunk
         f"Chunk:     {chunk_size} byte(s)",
         f"Step mode: {step_mode}",
         f"Play mode: {play_mode}, op delay={op_delay:.3f}s",
-        f"Delay:    fixed={op_delay:.3f}s; motion mode available",
+        (f"Delay:     moves <= {state.short_move_mm:g} mm add {state.short_op_delay:.3f}s; others add {op_delay:.3f}s"
+         if state.short_op_delay is not None else
+         "Delay:     motion estimate; controls remain active during waits"),
         f"RTS/CTS:   {'on' if rtscts else 'off'}",
         "",
         f"State:     {sender_status(state)}",
@@ -297,8 +272,8 @@ def draw(stdscr, state: SenderState, filename: str, port: str, total: int, chunk
         f"Z jog:     {state.z_jog_mm:+.3f} mm   step={jog_step_mm:.3f} mm",
         f"Z offset:  {state.z_offset_mm:+.3f} mm ({z_units:+d} RML units)  {'SET' if state.z_offset_set else 'not set'}",
         f"Z rewrite: {state.z_rewrite_count} command(s), scale={z_scale:g} units/mm",
-        f"Est pos:   X={motion.x_mm:+.3f}  Y={motion.y_mm:+.3f}  Z={motion.z_mm:+.3f} mm",
-        f"Abort Z:   computed lift={abort_lift_mm:.3f} mm",
+        f"Cmd target: X={motion.x_mm:+.3f}  Y={motion.y_mm:+.3f}  Z={motion.z_mm:+.3f} mm (unmeasured)",
+        f"Wait:      {max(0.0, state.ready_at - time.monotonic()):.1f}s estimated remaining",
         f"Errors:    write={state.write_errors}, short={state.short_writes}",
         "",
         bar,
@@ -310,10 +285,10 @@ def draw(stdscr, state: SenderState, filename: str, port: str, total: int, chunk
         "  [Z-]    PAGE DOWN     jog Z down",
         "  [Z+]    PAGE UP       jog Z up",
         "  [ZERO]  z             use current Z jog as file Z offset",
-        "  [CLEAR] 0             clear Z jog/offset before sending file data",
-        "  [STOP]  s             stop sending",
-        f"  [ABORT] a             ESC.K + !MC0 + lift Z {abort_lift_mm:.3f} mm",
-        "  [QUIT]  q             quit/stop",
+        "  [CLEAR] 0             restore CLI Z offset before sending file data",
+        "  [STOP]  s             cancel buffer, spindle off, exit",
+        "  [ABORT] a             cancel job, spindle off; manual jog still available",
+        "  [QUIT]  q             cancel buffer, spindle off, exit",
         "",
         f"Status: {state.last_status}",
     ]
@@ -330,6 +305,8 @@ def rml_num_to_bytes(v: float) -> bytes:
     """
     Format an RML numeric value. The converter normally emits integers.
     """
+    if not math.isfinite(v):
+        raise ValueError("RML values must be finite")
     if abs(v - round(v)) < 1e-9:
         return str(int(round(v))).encode("ascii")
     return ("%.6f" % v).rstrip("0").rstrip(".").encode("ascii")
@@ -349,6 +326,10 @@ def apply_z_offset(payload: bytes, z_offset_mm: float, z_scale: float):
 
     Returns (new_payload, rewrite_count).
     """
+    if not math.isfinite(z_offset_mm) or not math.isfinite(z_scale) or z_scale <= 0:
+        raise ValueError("Z offset must be finite and scale must be positive")
+    if z_offset_mm and any(op.upper() in (b"PR;", b"^PR;") for op in records(payload)):
+        raise ValueError("Z offsets require absolute RML jobs")
     delta_units = z_offset_mm * z_scale
     count = 0
 
@@ -374,6 +355,41 @@ def apply_z_offset(payload: bytes, z_offset_mm: float, z_scale: float):
     return new_payload, count
 
 
+def prepare_payload(payload: bytes, args):
+    """Validate the complete job before opening the port; emit complete records."""
+    commands = []
+    bounds = [[], [], []]
+    moves = 0
+    for index, op in enumerate(records(payload), 1):
+        upper = op.upper()
+        if upper in (ROLAND_ABORT, b"^IN;", b"IN;", b"^PA;", b"PA;", b"!MC0;"):
+            pass
+        elif upper == b"!MC1;":
+            if not args.allow_spindle:
+                raise ValueError("Job enables spindle; use --allow-spindle only for cutting")
+        elif upper in (b"^PR;", b"PR;"):
+            raise ValueError("Job must use absolute coordinates; convert G-code with g2r.py")
+        elif (match := RML_V_RECORD_RE.fullmatch(op)) and op.endswith(b";"):
+            feed = float(match.group(1))
+            if not math.isfinite(feed) or not 0.1 <= feed <= 15:
+                raise ValueError(f"Record {index}: feed must be between 0.1 and 15 mm/s")
+        elif (match := RML_Z_RECORD_RE.fullmatch(op)) and op.endswith(b";"):
+            xyz = [float(value) / args.z_scale for value in match.groups()]
+            if not all(math.isfinite(value) for value in xyz):
+                raise ValueError(f"Record {index}: non-finite coordinate")
+            for axis, value in enumerate(xyz):
+                bounds[axis].append(value)
+            moves += 1
+        else:
+            raise ValueError(f"Record {index}: unsupported/malformed RML {printable_op(op)}")
+        commands.append(op)
+    if not commands:
+        raise ValueError("Job is empty")
+    ranges = [(min(values), max(values)) if values else None for values in bounds]
+    summary = f"{len(commands)} records, {moves} moves; XYZ target ranges in mm: {ranges}"
+    return b"\n".join(commands) + b"\n", summary
+
+
 def make_xyz_jog_cmd(dx_mm: float, dy_mm: float, dz_mm: float, unit_scale: float, feed_mm_s: float) -> bytes:
     """
     Build a relative XYZ jog command for MDX-15/20 3D mode.
@@ -385,6 +401,10 @@ def make_xyz_jog_cmd(dx_mm: float, dy_mm: float, dz_mm: float, unit_scale: float
     The command leaves the machine in absolute mode afterwards so normal job
     playback can continue in the converter's expected mode.
     """
+    if not all(math.isfinite(v) for v in (dx_mm, dy_mm, dz_mm, unit_scale, feed_mm_s)):
+        raise ValueError("Jog values must be finite")
+    if unit_scale <= 0 or not 0.1 <= feed_mm_s <= 15:
+        raise ValueError("Jog scale must be positive and feed must be in 0.1..15 mm/s")
     x_units = int(round(dx_mm * unit_scale))
     y_units = int(round(dy_mm * unit_scale))
     z_units = int(round(dz_mm * unit_scale))
@@ -403,54 +423,6 @@ def make_z_jog_cmd(delta_mm: float, z_scale: float, feed_mm_s: float) -> bytes:
     return make_xyz_jog_cmd(0.0, 0.0, delta_mm, z_scale, feed_mm_s)
 
 
-def compute_abort_z_lift_mm(motion: MotionState, args) -> float:
-    """
-    Estimate how much relative +Z lift is needed to return to Z=0.
-
-    During normal playback, motion.z_mm is parsed from the already-rewritten
-    outgoing Zx,y,z; commands, so it includes the selected Z offset.
-
-    Example:
-      selected touch-off offset = -0.5 mm
-      last original file Z      = -1.0 mm
-      effective sent Z          = -1.5 mm
-      abort lift                = +1.5 mm
-
-    If the estimate says we are already at/above Z=0, no automatic Z lift is
-    added unless --abort-z-min-lift-mm asks for one.
-    """
-    lift = max(0.0, -motion.z_mm)
-    lift = max(lift, args.abort_z_min_lift_mm)
-    lift += args.abort_z_extra_lift_mm
-    return max(0.0, lift)
-
-
-def make_abort_cmd(z_lift_mm: float, z_scale: float, feed_mm_s: float) -> bytes:
-    """
-    Build a safer abort command for MDX-15.
-
-    Sequence:
-      1. ESC.K clears/aborts buffered work.
-      2. ^IN makes sure 3D/caret RML is active.
-      3. !MC0 stops the spindle/motor.
-      4. Relative +Z lift raises the tool back toward estimated Z=0.
-      5. ^PA returns to absolute mode.
-
-    This still does not use !ZE.
-    """
-    lift_units = int(round(max(0.0, z_lift_mm) * z_scale))
-    feed_txt = rml_num_to_bytes(feed_mm_s)
-    cmd = ROLAND_ABORT + b"^IN;!MC0;"
-    if lift_units > 0:
-        cmd += b"^PR;V" + feed_txt + b";Z0,0," + str(lift_units).encode("ascii") + b";"
-    cmd += b"^PA;"
-    return cmd
-
-
-def clamp_float(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
-
-
 def estimate_op_delay(chunk: bytes, motion: MotionState, args) -> float:
     """
     Estimate post-send delay for one RML operation.
@@ -463,10 +435,13 @@ def estimate_op_delay(chunk: bytes, motion: MotionState, args) -> float:
       Zx,y,z;   3-axis move in RML units, converted using --z-scale
 
     The delay is:
-      distance_mm / feed_mm_s * --motion-delay-factor + --motion-overhead
+      distance_mm / feed_mm_s * motion_delay_factor + selected_pause
 
-    Then clamped to:
-      --motion-min-delay <= delay <= --motion-max-delay
+    By default selected_pause is op_delay. Optional short-move timing uses
+    short_op_delay for known-position moves up to short_move_mm. Mode/feed/
+    spindle records and moves from an unknown position retain op_delay.
+
+    Long moves retain their full estimated duration; the UI wait is nonblocking.
     """
     op = chunk.strip()
 
@@ -476,20 +451,19 @@ def estimate_op_delay(chunk: bytes, motion: MotionState, args) -> float:
     upper = op.upper()
 
     # Mode / init commands.
-    if upper.startswith(b"^IN"):
-        motion.x_mm = 0.0
-        motion.y_mm = 0.0
-        motion.z_mm = 0.0
+    if upper in (b"^IN;", b"IN;"):
+        # IN does not supply physical position feedback. Retain our last target.
         motion.absolute = True
-        return args.motion_overhead
+        motion.target_known = False
+        return args.op_delay
 
     if upper.startswith(b"^PA") or upper.startswith(b"PA"):
         motion.absolute = True
-        return args.motion_overhead
+        return args.op_delay
 
     if upper.startswith(b"^PR") or upper.startswith(b"PR"):
         motion.absolute = False
-        return args.motion_overhead
+        return args.op_delay
 
     v_match = RML_V_RECORD_RE.match(op)
     if v_match:
@@ -499,7 +473,7 @@ def estimate_op_delay(chunk: bytes, motion: MotionState, args) -> float:
                 motion.feed_mm_s = v
         except Exception:
             pass
-        return args.motion_overhead
+        return args.op_delay
 
     z_match = RML_Z_RECORD_RE.match(op)
     if not z_match:
@@ -523,18 +497,34 @@ def estimate_op_delay(chunk: bytes, motion: MotionState, args) -> float:
     dy = ty - motion.y_mm
     dz = tz - motion.z_mm
     dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    position_known = motion.target_known
+    if motion.absolute and not position_known:
+        # Bound the first estimate by the MDX-15 travel diagonal rather than
+        # treating the process's initial (0,0,0) as a known physical position.
+        dist = max(dist, math.sqrt(152.4**2 + 101.6**2 + 60.5**2))
+    motion.target_known = True
 
     motion.x_mm, motion.y_mm, motion.z_mm = tx, ty, tz
 
     feed = max(0.001, motion.feed_mm_s)
-    delay = (dist / feed) * args.motion_delay_factor + args.motion_overhead
-    return clamp_float(delay, args.motion_min_delay, args.motion_max_delay)
+    pause = args.op_delay
+    if (position_known and args.short_op_delay is not None
+            and dist <= args.short_move_mm + 1e-12):
+        pause = args.short_op_delay
+    delay = (dist / feed) * args.motion_delay_factor + pause
+    return max(delay, args.motion_min_delay)
 
 
 def delay_after_op(chunk: bytes, motion: MotionState, args) -> float:
-    if args.op_delay_mode == "motion":
-        return estimate_op_delay(chunk, motion, args)
-    return args.op_delay
+    """Select the host pause while retaining the complete movement estimate."""
+    return estimate_op_delay(chunk, motion, args)
+
+
+def estimate_job_seconds(payload: bytes, args) -> float:
+    """Offline schedule estimate; never opens serial or changes the payload."""
+    motion = MotionState(feed_mm_s=args.initial_feed_mm_s,
+                         target_known=args.start_at_zero)
+    return sum(delay_after_op(op, motion, args) for op in records(payload))
 
 
 def send_xyz_jog(
@@ -554,15 +544,19 @@ def send_xyz_jog(
         return
 
     try:
-        ser.write(cmd)
-        if flush_each_chunk:
-            ser.flush()
+        # Restore modal feed after a manual jog so the next job move is unchanged.
+        cmd += b"V" + rml_num_to_bytes(motion.feed_mm_s) + b";"
+        write_record(ser, cmd)
+        actual = [round(v * unit_scale) / unit_scale for v in (dx_mm, dy_mm, dz_mm)]
+        dx_mm, dy_mm, dz_mm = actual
         state.x_jog_mm += dx_mm
         state.y_jog_mm += dy_mm
         state.z_jog_mm += dz_mm
         motion.x_mm += dx_mm
         motion.y_mm += dy_mm
         motion.z_mm += dz_mm
+        motion.absolute = True
+        state.ready_at = time.monotonic() + math.sqrt(sum(v*v for v in actual)) / feed_mm_s * 1.2 + 0.1
         state.current_op_offset = -2
         state.current_op = printable_op(cmd)
 
@@ -580,6 +574,8 @@ def send_xyz_jog(
     except Exception as ex:
         state.write_errors += 1
         state.last_status = f"Jog failed: {ex!r}"
+        state.stopped = True
+        state.playing = False
 
 
 def send_z_jog(ser, state: SenderState, motion: MotionState, delta_mm: float, z_scale: float, feed_mm_s: float, flush_each_chunk: bool):
@@ -587,20 +583,17 @@ def send_z_jog(ser, state: SenderState, motion: MotionState, delta_mm: float, z_
 
 
 def send_safe_abort(ser, state: SenderState, motion: MotionState, args, status_prefix: str = "Abort"):
-    z_lift_mm = compute_abort_z_lift_mm(motion, args)
-    cmd = make_abort_cmd(z_lift_mm, args.z_scale, args.abort_z_feed_mm_s)
+    cmd = ABORT
+    state.job_cancelled = True
+    motion.target_known = False
     try:
-        ser.write(cmd)
-        ser.flush()
+        abort(ser)
         state.abort_sent = True
         state.current_op_offset = -5
         state.current_op = printable_op(cmd)
-        if z_lift_mm > 0:
-            motion.z_mm += z_lift_mm
-        state.last_status = (
-            f"{status_prefix}: sent ESC.K, !MC0, computed Z lift "
-            f"{z_lift_mm:.3f} mm; est Z={motion.z_mm:+.3f} mm"
-        )
+        state.job_cancelled = True
+        state.ready_at = time.monotonic() + 0.25
+        state.last_status = f"{status_prefix}: cancellation/spindle-off sent; actual position unknown"
     except Exception as ex:
         state.write_errors += 1
         state.last_status = f"{status_prefix}: safe abort send failed: {ex!r}"
@@ -615,6 +608,14 @@ def handle_key(ch: int, ser, state: SenderState, motion: MotionState, args, payl
         bytes                   new payload after Z offset rewrite
     """
     if ch < 0:
+        return None
+
+    if state.job_cancelled and ch in (ord(" "), ord("p"), ord("P"), 10, 13, curses.KEY_ENTER, ord("n"), ord("N")):
+        state.last_status = "Job cancelled; reopen the file after checking position"
+        return None
+    jog_keys = (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN, curses.KEY_NPAGE, curses.KEY_PPAGE)
+    if ch in jog_keys and time.monotonic() < state.ready_at:
+        state.last_status = "Wait for estimated motion completion before jogging"
         return None
 
     if ch in (ord(" "), ord("p"), ord("P")):
@@ -734,33 +735,30 @@ def handle_key(ch: int, ser, state: SenderState, motion: MotionState, args, payl
             state.last_status = "Cannot clear Z offset after file sending has started"
             return None
 
-        state.z_jog_mm = 0.0
         state.z_offset_mm = args.z_offset_mm
         state.z_offset_set = abs(args.z_offset_mm) > 1e-12
         new_payload, count = apply_z_offset(payload_base, state.z_offset_mm, args.z_scale)
         state.z_rewrite_count = count
         state.current_op_offset = -4
         state.current_op = "Z offset cleared"
-        state.last_status = f"Z jog cleared; offset={state.z_offset_mm:+.3f} mm, rewrote {count} Z command(s)"
+        state.last_status = f"File offset restored; tool unchanged; rewrote {count} Z command(s)"
         return new_payload
 
     if ch in (ord("s"), ord("S"), ord("q"), ord("Q")):
         state.stopped = True
         state.playing = False
         state.paused = False
+        state.step_requested = False
         state.last_status = "Stopped by user"
-        if args.abort_on_stop and not state.abort_sent:
-            send_safe_abort(ser, state, motion, args, "Stop requested")
+        send_safe_abort(ser, state, motion, args, "Stop requested")
         return None
 
     if ch in (ord("a"), ord("A")):
-        # Abort is an in-session emergency action, not a request to leave the
-        # player. It stops automatic playback, clears the MDX buffer, stops the
-        # spindle, lifts Z according to the current estimate, and leaves the UI
-        # alive for inspection/jogging/quit.
+        # The interrupted job cannot be resumed; manual recovery remains available.
         state.playing = False
         state.paused = True
         state.step_requested = False
+        state.job_cancelled = True
         send_safe_abort(ser, state, motion, args, "Abort")
         return None
 
@@ -778,6 +776,12 @@ def next_step_end(payload: bytes, start: int, total: int, chunk_size: int, step_
     """
     if start >= total:
         return total
+
+    if step_mode == "record":
+        end = record_end(payload, start)
+        if end - start > max_step:
+            raise ValueError("RML record exceeds maximum length")
+        return end
 
     if step_mode == "chunk":
         return min(total, start + chunk_size)
@@ -811,40 +815,17 @@ def next_nonempty_step(payload: bytes, start: int, total: int, chunk_size: int, 
 
 def write_chunk(ser, state: SenderState, chunk: bytes, status_word: str, flush_each_chunk: bool, poll_delay: float) -> int:
     try:
-        written = ser.write(chunk)
-        if written is None:
-            written = len(chunk)
-
-        if written <= 0:
-            state.short_writes += 1
-            state.last_status = "Serial write returned 0 bytes"
-            time.sleep(poll_delay)
-            return 0
-
+        written = write_record(ser, chunk)
         state.bytes_sent += written
-
-        if written < len(chunk):
-            state.short_writes += 1
-            state.last_status = f"Short write: {written}/{len(chunk)}"
-        else:
-            state.last_status = status_word
-
-        if flush_each_chunk:
-            ser.flush()
-
+        state.last_status = status_word
         return written
-
-    except serial.SerialTimeoutException:
-        state.write_errors += 1
-        state.last_status = "Serial write timeout; retrying"
-        time.sleep(poll_delay)
-        return 0
-
     except Exception as ex:
+        # A timeout may have transmitted a prefix. Never replay the command.
         state.write_errors += 1
-        state.last_status = f"Serial write failed: {ex!r}"
+        state.last_status = f"Serial write failed; job cancelled: {ex!r}"
         state.stopped = True
         state.playing = False
+        state.step_requested = False
         return 0
 
 
@@ -852,217 +833,117 @@ def send_loop(stdscr, args):
     if serial is None:
         raise RuntimeError("pyserial is not installed. Install with: python3 -m pip install pyserial")
 
+    # Validate before opening the device or issuing startup commands.
+    with open(args.file, "rb") as f:
+        payload_base = f.read()
+    payload, initial_rewrites = apply_z_offset(payload_base, args.z_offset_mm, args.z_scale)
+    payload, _ = prepare_payload(payload, args)
+    total = len(payload)
+    filename = os.path.basename(args.file)
+    state = SenderState(
+        started_at=time.time(), last_status="Ready; press PLAY or STEP",
+        z_offset_mm=args.z_offset_mm,
+        z_offset_set=abs(args.z_offset_mm) > 1e-12,
+        z_rewrite_count=initial_rewrites,
+        short_op_delay=args.short_op_delay,
+        short_move_mm=args.short_move_mm,
+    )
+    motion = MotionState(feed_mm_s=args.initial_feed_mm_s, target_known=args.start_at_zero)
+
+    def redraw():
+        draw(stdscr, state, filename, args.port, total, args.chunk_size,
+             args.rtscts, args.step_mode, args.play_mode, args.op_delay,
+             args.jog_step_mm, args.xy_jog_step_mm, args.z_scale, 0.0, motion)
+
     curses.curs_set(0)
     stdscr.nodelay(True)
     stdscr.keypad(True)
     curses.use_default_colors()
-
-    with open(args.file, "rb") as f:
-        file_payload = f.read()
-
-    if args.prepend_safe:
-        payload_base = ROLAND_SAFE_INIT + file_payload
-    else:
-        payload_base = file_payload
-
-    payload, initial_rewrites = apply_z_offset(payload_base, args.z_offset_mm, args.z_scale)
-
-    total = len(payload)
-    filename = os.path.basename(args.file)
-
-    ser = serial.Serial(
-        port=args.port,
-        baudrate=args.baud,
-        bytesize=args.bytesize,
-        parity=args.parity,
-        stopbits=args.stopbits,
-        timeout=0,
-        write_timeout=args.write_timeout,
-        rtscts=args.rtscts,
-        dsrdtr=False,
-        xonxoff=False,
-    )
-
-    state = SenderState(
-        started_at=time.time(),
-        last_status="Opened serial port; press PLAY or STEP",
-        z_offset_mm=args.z_offset_mm,
-        z_offset_set=abs(args.z_offset_mm) > 1e-12,
-        z_rewrite_count=initial_rewrites,
-    )
-
-    motion = MotionState(feed_mm_s=max(0.001, args.initial_feed_mm_s))
-
+    ser = open_serial(args.port)
+    completed = False
     try:
-        if args.init:
-            state.current_op_offset = -1
-            state.current_op = printable_op(ROLAND_SAFE_INIT)
-            ser.write(ROLAND_SAFE_INIT)
-            ser.flush()
-            state.last_status = "Sent safe init; press PLAY or STEP"
-            time.sleep(args.init_delay)
-
-        draw(stdscr, state, filename, args.port, total, args.chunk_size, args.rtscts, args.step_mode, args.play_mode, args.op_delay, args.jog_step_mm, args.xy_jog_step_mm, args.z_scale, compute_abort_z_lift_mm(motion, args), motion)
-
-        while state.bytes_sent < total and not state.stopped:
-            ch = stdscr.getch()
-            new_payload = handle_key(ch, ser, state, motion, args, payload_base)
+        # A confirmed power cycle already cleared the device buffer. This path
+        # permits testing playback independently of the cancellation sequence.
+        if args.fresh_start:
+            write_record(ser, b"!MC0;")
+        else:
+            abort(ser)
+        state.ready_at = time.monotonic() + max(args.init_delay, args.op_delay)
+        while not state.stopped:
+            new_payload = handle_key(stdscr.getch(), ser, state, motion, args, payload_base)
             if new_payload is not None:
-                payload = new_payload
+                payload, _ = prepare_payload(new_payload, args)
                 total = len(payload)
-
             if state.stopped:
                 break
-
-            if state.playing:
-                if args.play_mode == "record":
-                    start, end, chunk = next_nonempty_step(
-                        payload,
-                        state.bytes_sent,
-                        total,
-                        args.chunk_size,
-                        "record",
-                        args.max_step_bytes,
-                    )
-
-                    if not chunk:
-                        state.bytes_sent = total
-                        state.playing = False
-                        state.paused = False
-                        state.last_status = "Done"
-                    else:
-                        if start != state.bytes_sent:
-                            state.bytes_sent = start
-
-                        set_current_op(state, payload, state.bytes_sent, chunk)
-                        written = write_chunk(
-                            ser,
-                            state,
-                            chunk,
-                            "Playing OP",
-                            args.flush_each_chunk,
-                            args.poll_delay,
-                        )
-
-                        if written > 0:
-                            delay = delay_after_op(chunk, motion, args)
-                            if delay > 0:
-                                time.sleep(delay)
-                else:
-                    end = min(total, state.bytes_sent + args.chunk_size)
-                    chunk = payload[state.bytes_sent:end]
-                    set_current_op(state, payload, state.bytes_sent)
-                    write_chunk(
-                        ser,
-                        state,
-                        chunk,
-                        "Playing chunk",
-                        args.flush_each_chunk,
-                        args.poll_delay,
-                    )
-
-                    if args.chunk_delay > 0:
-                        time.sleep(args.chunk_delay)
-
-            elif state.step_requested:
+            ready = time.monotonic() >= state.ready_at
+            if state.bytes_sent >= total and ready and not state.job_cancelled:
+                completed = True
+                break
+            if ready and not state.job_cancelled and (state.playing or state.step_requested):
                 start, end, chunk = next_nonempty_step(
-                    payload,
-                    state.bytes_sent,
-                    total,
-                    args.chunk_size,
-                    args.step_mode,
-                    args.max_step_bytes,
+                    payload, state.bytes_sent, total, args.chunk_size,
+                    "record", args.max_step_bytes,
                 )
-
                 if not chunk:
                     state.bytes_sent = total
-                    state.step_requested = False
-                    state.playing = False
-                    state.paused = False
-                    state.last_status = "Done"
                 else:
-                    if start != state.bytes_sent:
-                        state.bytes_sent = start
-                    set_current_op(state, payload, state.bytes_sent, chunk)
-                    written = write_chunk(
-                        ser,
-                        state,
-                        chunk,
-                        "Step sent",
-                        args.flush_each_chunk,
-                        args.poll_delay,
-                    )
-                    if written > 0:
-                        state.steps_sent += 1
-                        # Keep motion estimator state consistent even during STEP.
-                        delay_after_op(chunk, motion, args)
+                    state.bytes_sent = start
+                    set_current_op(state, payload, start, chunk)
+                    stepping = state.step_requested
+                    written = write_chunk(ser, state, chunk, "Step sent" if stepping else "Playing", False, args.poll_delay)
+                    if written:
+                        state.ready_at = time.monotonic() + delay_after_op(chunk, motion, args)
+                        if stepping:
+                            state.steps_sent += 1
+                if state.step_requested:
                     state.step_requested = False
                     state.playing = False
                     state.paused = True
-
-            else:
-                time.sleep(args.poll_delay)
-
-            draw(stdscr, state, filename, args.port, total, args.chunk_size, args.rtscts, args.step_mode, args.play_mode, args.op_delay, args.jog_step_mm, args.xy_jog_step_mm, args.z_scale, compute_abort_z_lift_mm(motion, args), motion)
-
-        if state.bytes_sent >= total and not state.stopped:
-            state.playing = False
-            state.paused = False
-            try:
-                ser.flush()
-            except Exception:
-                pass
-            state.last_status = "Done"
-            draw(stdscr, state, filename, args.port, total, args.chunk_size, args.rtscts, args.step_mode, args.play_mode, args.op_delay, args.jog_step_mm, args.xy_jog_step_mm, args.z_scale, compute_abort_z_lift_mm(motion, args), motion)
+            redraw()
+            time.sleep(args.poll_delay)
+        if state.write_errors:
+            raise RuntimeError(state.last_status)
+        if completed:
+            # Even a file without a footer must not leave the spindle enabled.
+            completed = False
+            write_record(ser, b"!MC0;^PA;")
+            completed = True
+            state.playing = state.paused = False
+            state.last_status = "File sent; estimated wait complete (no machine position feedback)"
+            redraw()
             time.sleep(args.done_delay)
-        else:
-            draw(stdscr, state, filename, args.port, total, args.chunk_size, args.rtscts, args.step_mode, args.play_mode, args.op_delay, args.jog_step_mm, args.xy_jog_step_mm, args.z_scale, compute_abort_z_lift_mm(motion, args), motion)
-            time.sleep(args.done_delay)
-
     finally:
         try:
+            if not completed or state.stopped:
+                # Includes Ctrl-C, rendering exceptions, and uncertain writes.
+                abort(ser)
+        finally:
             ser.close()
-        except Exception:
-            pass
 
 
 def apply_constant_args(args):
     """
     Attach MDX-15 workflow constants to the argparse namespace.
 
-    Only job file, serial port, and --z-offset-mm are operator CLI inputs now.
-    Everything else is intentionally fixed here so changing behavior requires a
-    code edit, not a forgotten command-line option.
+    Serial settings live in mdx.py. Jog sizes and timing stay fixed here.
     """
-    args.baud = DEFAULT_BAUD
-    args.bytesize = DEFAULT_BYTESIZE
-    args.parity = DEFAULT_PARITY
-    args.stopbits = DEFAULT_STOPBITS
     args.rtscts = DEFAULT_RTSCTS
 
     args.chunk_size = DEFAULT_CHUNK_SIZE
     args.step_mode = DEFAULT_STEP_MODE
     args.play_mode = DEFAULT_PLAY_MODE
-    args.op_delay = DEFAULT_OP_DELAY
-    args.op_delay_mode = DEFAULT_OP_DELAY_MODE
+    args.op_delay = getattr(args, "op_delay", DEFAULT_OP_DELAY)
+    args.short_op_delay = getattr(args, "short_op_delay", None)
+    args.short_move_mm = getattr(args, "short_move_mm", 1.0)
     args.initial_feed_mm_s = DEFAULT_INITIAL_FEED_MM_S
     args.motion_overhead = DEFAULT_MOTION_OVERHEAD
     args.motion_delay_factor = DEFAULT_MOTION_DELAY_FACTOR
     args.motion_min_delay = DEFAULT_MOTION_MIN_DELAY
-    args.motion_max_delay = DEFAULT_MOTION_MAX_DELAY
     args.max_step_bytes = DEFAULT_MAX_STEP_BYTES
-    args.write_timeout = DEFAULT_WRITE_TIMEOUT
-    args.chunk_delay = DEFAULT_CHUNK_DELAY
     args.poll_delay = DEFAULT_POLL_DELAY
-    args.flush_each_chunk = DEFAULT_FLUSH_EACH_CHUNK
 
-    args.init = DEFAULT_INIT
-    args.prepend_safe = DEFAULT_PREPEND_SAFE
     args.init_delay = DEFAULT_INIT_DELAY
-    args.abort_on_stop = DEFAULT_ABORT_ON_STOP
-    args.abort_z_min_lift_mm = DEFAULT_ABORT_Z_MIN_LIFT_MM
-    args.abort_z_extra_lift_mm = DEFAULT_ABORT_Z_EXTRA_LIFT_MM
-    args.abort_z_feed_mm_s = DEFAULT_ABORT_Z_FEED_MM_S
     args.done_delay = DEFAULT_DONE_DELAY
 
     args.z_scale = DEFAULT_Z_SCALE
@@ -1091,7 +972,28 @@ def parse_args(argv):
         help="Initial file Z offset in mm. Negative lowers all Z commands. Default: 0",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    return apply_constant_args(p.parse_args(argv))
+    p.add_argument("--dry-run", action="store_true", help="Validate and summarize the job without opening serial")
+    p.add_argument("--allow-spindle", action="store_true", help="Permit !MC1 spindle-on commands in this job")
+    p.add_argument("--op-delay", type=float, default=DEFAULT_OP_DELAY,
+                   help="Base pause added to movement duration plus margin (default: 0.25 seconds)")
+    p.add_argument("--short-op-delay", type=float,
+                   help="Optional shorter pause for short moves; mode/feed/spindle records retain --op-delay")
+    p.add_argument("--short-move-mm", type=float, default=1.0,
+                   help="Maximum 3D move length using --short-op-delay (default: 1 mm)")
+    p.add_argument("--start-at-zero", action="store_true",
+                   help="Operator confirms the machine is at X0/Y0/Z0; calculate first movement from zero")
+    p.add_argument("--fresh-start", action="store_true",
+                   help="Operator confirms power-cycle startup finished and old work is cleared; send spindle-off instead of initial cancellation")
+    args = p.parse_args(argv)
+    if not math.isfinite(args.op_delay) or args.op_delay < 0:
+        p.error("--op-delay must be finite and >= 0")
+    if args.short_op_delay is not None and (
+            not math.isfinite(args.short_op_delay)
+            or not 0 <= args.short_op_delay <= args.op_delay):
+        p.error("--short-op-delay must be finite and between 0 and --op-delay")
+    if not math.isfinite(args.short_move_mm) or args.short_move_mm <= 0:
+        p.error("--short-move-mm must be finite and > 0")
+    return apply_constant_args(args)
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
@@ -1100,69 +1002,18 @@ def main(argv=None):
         print(f"File not found: {args.file}", file=sys.stderr)
         return 2
 
-    if args.chunk_size <= 0:
-        print("--chunk-size must be > 0", file=sys.stderr)
+    try:
+        with open(args.file, "rb") as f:
+            payload, _ = apply_z_offset(f.read(), args.z_offset_mm, args.z_scale)
+        payload, summary = prepare_payload(payload, args)
+    except (OSError, ValueError) as ex:
+        print(f"Preflight failed: {ex}", file=sys.stderr)
         return 2
-
-    if args.max_step_bytes <= 0:
-        print("--max-step-bytes must be > 0", file=sys.stderr)
-        return 2
-
-    if args.op_delay < 0:
-        print("--op-delay must be >= 0", file=sys.stderr)
-        return 2
-
-    if args.initial_feed_mm_s <= 0:
-        print("--initial-feed-mm-s must be > 0", file=sys.stderr)
-        return 2
-
-    if args.motion_overhead < 0:
-        print("--motion-overhead must be >= 0", file=sys.stderr)
-        return 2
-
-    if args.motion_delay_factor <= 0:
-        print("--motion-delay-factor must be > 0", file=sys.stderr)
-        return 2
-
-    if args.motion_min_delay < 0:
-        print("--motion-min-delay must be >= 0", file=sys.stderr)
-        return 2
-
-    if args.motion_max_delay < args.motion_min_delay:
-        print("--motion-max-delay must be >= --motion-min-delay", file=sys.stderr)
-        return 2
-
-    if args.z_scale <= 0:
-        print("--z-scale must be > 0", file=sys.stderr)
-        return 2
-
-    if args.jog_step_mm <= 0:
-        print("--jog-step-mm must be > 0", file=sys.stderr)
-        return 2
-
-    if args.jog_feed_mm_s <= 0:
-        print("--jog-feed-mm-s must be > 0", file=sys.stderr)
-        return 2
-
-    if args.xy_jog_step_mm <= 0:
-        print("--xy-jog-step-mm must be > 0", file=sys.stderr)
-        return 2
-
-    if args.xy_jog_feed_mm_s <= 0:
-        print("--xy-jog-feed-mm-s must be > 0", file=sys.stderr)
-        return 2
-
-    if args.abort_z_min_lift_mm < 0:
-        print("--abort-z-min-lift-mm must be >= 0", file=sys.stderr)
-        return 2
-
-    if args.abort_z_extra_lift_mm < 0:
-        print("--abort-z-extra-lift-mm must be >= 0", file=sys.stderr)
-        return 2
-
-    if args.abort_z_feed_mm_s <= 0:
-        print("--abort-z-feed-mm-s must be > 0", file=sys.stderr)
-        return 2
+    if args.dry_run:
+        print(summary)
+        print(f"Estimated motion-and-pause schedule: {estimate_job_seconds(payload, args) / 60:.1f} minutes")
+        print("No serial connection opened. Target ranges are not machine travel validation.")
+        return 0
 
     try:
         curses.wrapper(send_loop, args)
